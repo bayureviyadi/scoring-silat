@@ -9,13 +9,15 @@ const firebaseConfig = {
     projectId: "silat-scoring-a3f53" 
 };
 
-// Inisialisasi Firebase yang aman
 if (!firebase.apps.length) {
     firebase.initializeApp(firebaseConfig);
 }
 const db = firebase.database();
 
-// 1. Sinkronisasi Informasi Pertandingan (Nama, Event, Babak)
+// Simpan ronde aktif secara global agar bisa diakses fungsi lain
+let currentRound = 1;
+
+// 1. Sinkronisasi Informasi Pertandingan
 db.ref('match_info').on('value', snap => {
     const d = snap.val(); 
     if(!d) return;
@@ -33,36 +35,75 @@ db.ref('match_info').on('value', snap => {
 db.ref('match_status').on('value', snap => {
     const d = snap.val(); 
     if(!d) return;
+    
+    currentRound = d.round || 1; // Update ronde global
+    
     let m = Math.floor(d.timeLeft / 60), s = d.timeLeft % 60;
-    document.getElementById('timerDisplay').innerText = `${m}:${s.toString().padStart(2,'0')}`;
+    const timerEl = document.getElementById('timerDisplay');
+    if(timerEl) timerEl.innerText = `${m}:${s.toString().padStart(2,'0')}`;
     
     // Update Indikator Ronde Aktif
     [1, 2, 3].forEach(n => {
         const rb = document.getElementById('rb' + n);
-        if (rb) rb.classList.toggle('active', d.round == n);
+        if (rb) rb.classList.toggle('active', currentRound == n);
+    });
+
+    // PENTING: Update lampu saat ronde berubah agar lampu lama mati
+    db.ref('log_dewan').once('value', snapshot => {
+        updateLampu(snapshot.val());
     });
 });
 
-// 3. Sinkronisasi Skor Utama (Hasil Hitungan Dewan)
+// 3. Sinkronisasi Skor Utama
 db.ref('score').on('value', snap => {
     const d = snap.val() || { Biru: 0, Merah: 0 };
     document.getElementById('scoreBiru').innerText = d.Biru;
     document.getElementById('scoreMerah').innerText = d.Merah;
 });
 
-// --- FITUR VISUAL (ANIMASI LAMPU) ---
-
-// Lampu untuk Binaan/Jatuhan/Hukuman
-function flashDewan(id, type) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    // P = Peringatan, T = Teguran, dll (Sesuaikan dengan class CSS kamu)
-    let cls = type.includes('P') ? 'active-p' : 'active-t';
-    el.classList.add(cls);
-    setTimeout(() => el.classList.remove(cls), 5000); // Bertahan 5 detik agar terlihat penonton
+// Fitur Menyembunyikan/Menampilkan Timer
+function toggleTimer() {
+    const timerElement = document.getElementById('timerDisplay');
+    if (timerElement) {
+        timerElement.classList.toggle('hidden');
+    }
 }
 
-// Lampu untuk Klik Juri (Pukulan/Tendangan)
+// --- LOGIKA LAMPU PELANGGARAN PERMANEN ---
+
+function updateLampu(logs) {
+    if (!logs) logs = {};
+    const categories = ['BN1', 'BN2', 'T1', 'T2', 'P1', 'P2'];
+    const sides = ['Biru', 'Merah'];
+
+    // Reset semua lampu ke posisi MATI (hapus class tanpa timer)
+    sides.forEach(s => {
+        categories.forEach(c => {
+            const el = document.getElementById(`${s}-${c}`);
+            if (el) el.classList.remove('active-p', 'active-t', 'active-binaan'); 
+        });
+    });
+
+    // Nyalakan lampu jika data ada di ronde aktif
+    Object.values(logs).forEach(log => {
+        if (log.ronde == currentRound) {
+            const el = document.getElementById(`${log.sudut}-${log.aksi}`);
+            if (el) {
+                if (log.aksi.includes('BN')) el.classList.add('active-binaan');
+                else if (log.aksi.includes('T')) el.classList.add('active-t');
+                else if (log.aksi.includes('P')) el.classList.add('active-p');
+            }
+        }
+    });
+}
+
+// Listener log_dewan untuk perubahan data real-time
+db.ref('log_dewan').on('value', snap => {
+    updateLampu(snap.val());
+});
+
+// --- LOGIKA LAMPU JURI (FLASH 1 DETIK) ---
+
 function flashJuri(juriId, sudut, aksi) {
     const id = `box-${sudut}-${aksi}-${juriId}`;
     const el = document.getElementById(id);
@@ -72,15 +113,12 @@ function flashJuri(juriId, sudut, aksi) {
     setTimeout(() => el.classList.remove(activeClass), 1000);
 }
 
-// Listener Log Dewan untuk Trigger Animasi
-db.ref('log_dewan').on('child_added', snap => {
-    const d = snap.val(); 
-    // Format ID biasanya: Biru-Jatuhan atau Merah-T1
-    flashDewan(`${d.sudut}-${d.aksi}`, d.aksi);
-});
-
-// Listener Log Wasit untuk Trigger Lampu Juri
-db.ref('log_wasit').on('child_added', snap => {
-    const d = snap.val(); 
-    flashJuri(d.wasit, d.sudut, d.aksi);
+db.ref('log_wasit').limitToLast(1).on('child_added', snap => {
+    const d = snap.val();
+    if (!d) return;
+    const sekarang = Date.now();
+    // Hanya flash jika data masuk dalam 3 detik terakhir (mencegah flash saat baru buka halaman)
+    if (sekarang - (d.waktu || 0) < 3000) {
+        flashJuri(d.wasit, d.sudut, d.aksi);
+    }
 });

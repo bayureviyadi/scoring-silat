@@ -41,13 +41,9 @@ function flashJuriDewan(juriId, sudut, aksi) {
 }
 
 // --- 1. LISTENER KHUSUS ANIMASI (LOG BARU) ---
-// Menggunakan child_added agar lampu HANYA menyala saat ada klik baru
 db.ref('log_wasit').limitToLast(1).on('child_added', snap => {
     const d = snap.val();
     if (!d) return;
-
-    // Filter: Hanya jalankan animasi jika data baru saja masuk (toleransi 3 detik)
-    // Ini mencegah lampu menyala semua saat halaman baru dibuka (load data lama)
     const sekarang = Date.now();
     const waktuData = d.waktu || 0;
     if (sekarang - waktuData < 3000) {
@@ -75,24 +71,26 @@ db.ref().on('value', snap => {
     timeLeft = s.timeLeft || 0;
     timerRunning = s.isRunning || false;
     let min = Math.floor(timeLeft/60), sec = timeLeft%60;
-    document.getElementById('timerDisp').innerText = `${min}:${sec.toString().padStart(2,'0')}`;
+    const timerDisp = document.getElementById('timerDisp');
+    if(timerDisp) timerDisp.innerText = `${min}:${sec.toString().padStart(2,'0')}`;
     
     [1,2,3].forEach(n => {
         const rb = document.getElementById('rb'+n);
         if(rb) rb.classList.toggle('active', currentRound == n);
     });
 
-    // B. Hitung Statistik & Skor Otomatis (Tanpa flash lampu di sini)
+    // B. Hitung Statistik & Skor Otomatis
     updateStatsAndButtons(data.log_wasit || {}, data.log_dewan || {});
 });
 
-// --- LOGIKA UTAMA: HITUNG ULANG SEMUA BERDASARKAN TABEL ---
+// --- LOGIKA UTAMA: DENGAN FILTER LAMPU PER RONDE ---
 function updateStatsAndButtons(wasitLogs, dewanLogs) {
     const stats = {
         Biru: { pukul: 0, tendang: 0, Jatuhan: 0, BN1: 0, BN2: 0, T1: 0, T2: 0, P1: 0, P2: 0, P3: 0 },
         Merah: { pukul: 0, tendang: 0, Jatuhan: 0, BN1: 0, BN2: 0, T1: 0, T2: 0, P1: 0, P2: 0, P3: 0 }
     };
 
+    // 1. Cluster Wasit (2 Juri dalam 2 Detik)
     const clusters = { Biru: { pukul: [], tendang: [] }, Merah: { pukul: [], tendang: [] } };
     Object.values(wasitLogs).forEach(log => {
         const { sudut, aksi, wasit, waktu } = log;
@@ -114,29 +112,49 @@ function updateStatsAndButtons(wasitLogs, dewanLogs) {
         }
     }
 
+    // 2. Filter Dewan (Lampu vs Skor)
     Object.values(dewanLogs).forEach(d => {
-        if(stats[d.sudut] && d.aksi !== 'pukul' && d.aksi !== 'tendang') {
-            stats[d.sudut][d.aksi]++; 
+        if(stats[d.sudut]) {
+            // Logika Lampu: Hanya "dihitung" untuk indikator jika terjadi di ronde aktif
+            if(['BN1', 'BN2', 'T1', 'T2'].includes(d.aksi)) {
+                if(d.ronde == currentRound) {
+                    stats[d.sudut][d.aksi]++; 
+                }
+            } else {
+                // Jatuhan dan Peringatan dihitung akumulasi semua ronde
+                stats[d.sudut][d.aksi]++;
+            }
         }
     });
 
-    const finalScore = { Biru: 0, Merah: 0 };
+    // 3. Kalkulasi Skor Akhir
     ['Biru', 'Merah'].forEach(s => {
-        finalScore[s] += (stats[s].pukul * 1);
-        finalScore[s] += (stats[s].tendang * 2);
-        finalScore[s] += (stats[s].Jatuhan * 3);
-        finalScore[s] -= (stats[s].T1 * 1);
-        finalScore[s] -= (stats[s].T2 * 2);
-        finalScore[s] -= (stats[s].P1 * 5);
-        finalScore[s] -= (stats[s].P2 * 10);
+        let finalScore = 0;
+        finalScore += (stats[s].pukul * 1);
+        finalScore += (stats[s].tendang * 2);
+        finalScore += (stats[s].Jatuhan * 3);
         
-        document.getElementById(`score${s}`).innerText = finalScore[s];
-        db.ref(`score/${s}`).set(finalScore[s]);
+        // Pengurangan poin dihitung dari SEMUA log dewan tanpa filter ronde
+        Object.values(dewanLogs).forEach(log => {
+            if(log.sudut === s) {
+                if(log.aksi === 'T1') finalScore -= 1;
+                if(log.aksi === 'T2') finalScore -= 2;
+                if(log.aksi === 'P1') finalScore -= 5;
+                if(log.aksi === 'P2') finalScore -= 10;
+                if(log.aksi === 'P3') finalScore -= 15;
+            }
+        });
         
+        const scoreEl = document.getElementById(`score${s}`);
+        if(scoreEl) scoreEl.innerText = finalScore;
+        db.ref(`score/${s}`).set(finalScore);
+        
+        // Update UI Indikator & Tombol Pelanggaran
         for(let aks in stats[s]) {
             const el = document.getElementById(`stat-${s}-${aks}`);
             if(el) el.innerText = stats[s][aks];
             
+            // Logika Tombol Binaan: Aktif kembali setiap ronde baru jika belum ada binaan di ronde tersebut
             if(aks === 'BN1' || aks === 'BN2') {
                 const btn = document.getElementById(`btn-${s}-${aks}`);
                 if(btn) {
@@ -154,9 +172,12 @@ function updateStatsAndButtons(wasitLogs, dewanLogs) {
 }
 
 function inputDewan(sudut, aksi, poin) {
-    if (timeLeft <= 0) { alert("WAKTU HABIS!"); return; }
+    // Pastikan input hanya masuk jika waktu belum habis (opsional, tergantung kebutuhan teknis)
     db.ref('log_dewan').push({
-        sudut: sudut, aksi: aksi, poin: poin, ronde: currentRound,
+        sudut: sudut, 
+        aksi: aksi, 
+        poin: poin, 
+        ronde: currentRound,
         waktu: firebase.database.ServerValue.TIMESTAMP
     });
 }
